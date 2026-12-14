@@ -35,6 +35,7 @@ LOG_DIR = os.environ.get("LOG_DIR", "/logs")
 TG_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 FREE_THRESHOLD_GB = float(os.environ.get("FREE_THRESHOLD_GB", "100.0"))
+OD_MIN_TOTAL_GB = float(os.environ.get("OD_MIN_TOTAL_GB", "1024.0"))
 SYNC_SCHEDULE_TIME = os.environ.get("SYNC_SCHEDULE_TIME", "02:00")  # HH:MM format
 DEFAULT_DATA_FOLDERS = ["1000", "1001", "1002", "@team"]
 DOCKER_SRC = os.environ.get("DOCKER_SRC", "/docker_src")
@@ -175,6 +176,16 @@ def _parse_rclone_size_gb(size_str: str) -> float:
     return val * multipliers.get(unit, 0.0)
 
 
+def is_onedrive_remote(remote: str) -> bool:
+    """Return True if remote is configured as OneDrive (or uses an 'od*' name when config section is absent)."""
+    if os.path.exists(CONFIG_PATH):
+        cfg = configparser.ConfigParser()
+        cfg.read(CONFIG_PATH, encoding="utf-8")
+        if remote in cfg:
+            return cfg[remote].get("type", "").strip().lower() == "onedrive"
+    return remote.lower().startswith("od")
+
+
 def get_union_min_free_gb(union_section: str) -> float:
     """Read min_free_space (in GiB) from a union section in rclone.conf, returning 0.0 if unset."""
     if not os.path.exists(CONFIG_PATH):
@@ -294,6 +305,11 @@ def check_remote_quota(remote: str) -> dict:
         total = data.get("total", 0) / (1024**3)
         used = data.get("used", 0) / (1024**3)
         free = data.get("free", 0) / (1024**3)
+        if is_onedrive_remote(remote) and total < OD_MIN_TOTAL_GB:
+            return _error_quota_result(
+                remote,
+                f"總容量異常縮水 ({total:.1f} GB < {OD_MIN_TOTAL_GB:.0f} GB / 1TB，疑方案失效或被關閉)",
+            )
         status = "LOW_SPACE" if free < FREE_THRESHOLD_GB else "OK"
         return {
             "remote": remote,

@@ -175,6 +175,72 @@ upstreams = od1_1:fnOS_Backup od1_2:fnOS_Backup
             )
         self.assertIn("M365 2TB", report)
 
+    def test_od_account_below_1tb_triggers_error_in_check_remote_quota(self):
+        """If an OD account's total quota drops below 1TB (e.g. license closed -> 5GB), alert as ERROR."""
+        self._write_conf(
+            """
+[od1_1]
+type = onedrive
+
+[gd1_1]
+type = drive
+
+[od1_union]
+type = union
+upstreams = od1_1:fnOS_Backup
+min_free_space = 110G
+"""
+        )
+        fake_od_about = type("Res", (), {"returncode": 0, "stdout": '{"total": 5368709120, "used": 1073741824, "free": 4294967296}', "stderr": ""})()
+        with patch.object(sync_manager, "_run_rclone_about_with_retry", return_value=(fake_od_about, "")):
+            q_od = sync_manager.check_remote_quota("od1_1")
+        self.assertEqual(q_od["status"], "ERROR")
+        self.assertIn("方案失效", q_od["error"])
+
+        # Normal 1029 GiB OD account passes
+        fake_od_ok = type("Res", (), {"returncode": 0, "stdout": '{"total": 1104880336896, "used": 1051300619879, "free": 53579717017}', "stderr": ""})()
+        with patch.object(sync_manager, "_run_rclone_about_with_retry", return_value=(fake_od_ok, "")):
+            q_od_ok = sync_manager.check_remote_quota("od1_1")
+        self.assertEqual(q_od_ok["status"], "LOW_SPACE")
+
+        # Non-OD (Google Drive) < 1TB does not trigger OD 1TB check
+        fake_gd_small = type("Res", (), {"returncode": 0, "stdout": '{"total": 214748364800, "used": 0, "free": 214748364800}', "stderr": ""})()
+        with patch.object(sync_manager, "_run_rclone_about_with_retry", return_value=(fake_gd_small, "")):
+            q_gd = sync_manager.check_remote_quota("gd1_1")
+        self.assertEqual(q_gd["status"], "OK")
+
+    def test_run_health_guard_halts_when_od_account_below_1tb(self):
+        self._write_conf(
+            """
+[od1_1]
+type = onedrive
+
+[od1_2]
+type = onedrive
+
+[od1_union]
+type = union
+upstreams = od1_1:fnOS_Backup od1_2:fnOS_Backup
+min_free_space = 110G
+"""
+        )
+        fake_od1_closed = type("Res", (), {"returncode": 0, "stdout": '{"total": 5368709120, "used": 5368709120, "free": 0}', "stderr": ""})()
+        fake_od2_ok = type("Res", (), {"returncode": 0, "stdout": '{"total": 1104880336896, "used": 0, "free": 1104880336896}', "stderr": ""})()
+        sent_messages = []
+        with patch.object(
+            sync_manager,
+            "_run_rclone_about_with_retry",
+            side_effect=lambda r: (fake_od1_closed if r == "od1_1" else fake_od2_ok, ""),
+        ), patch.object(sync_manager, "send_telegram", side_effect=lambda m, **kw: sent_messages.append(m) or True):
+            can_proceed, status = sync_manager.run_health_guard()
+
+        self.assertFalse(can_proceed)
+        self.assertEqual(status, "ACCOUNT_ERROR")
+        self.assertEqual(len(sent_messages), 1)
+        self.assertIn("帳號異常告警", sent_messages[0])
+        self.assertIn("od1_1", sent_messages[0])
+        self.assertIn("總容量異常縮水", sent_messages[0])
+
 
 if __name__ == "__main__":
     unittest.main()
