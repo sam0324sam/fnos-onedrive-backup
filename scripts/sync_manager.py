@@ -154,6 +154,41 @@ def answer_telegram_callback(callback_query_id: str, text: str = "已刷新即�
         logging.warning(f"Failed to answer Telegram callback query: {e}")
 
 # ================= Rclone Helpers =================
+def _parse_rclone_size_gb(size_str: str) -> float:
+    """Parse rclone size strings (e.g. '50G', '110Gi', '1T') into GiB."""
+    raw = (size_str or "").strip().upper()
+    if not raw:
+        return 0.0
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([KMGTP]?)I?B?$", raw)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2)
+    multipliers = {
+        "": 1.0 / (1024**3),
+        "K": 1.0 / (1024**2),
+        "M": 1.0 / 1024.0,
+        "G": 1.0,
+        "T": 1024.0,
+        "P": 1024.0 * 1024.0,
+    }
+    return val * multipliers.get(unit, 0.0)
+
+
+def get_union_min_free_gb(union_section: str) -> float:
+    """Read min_free_space (in GiB) from a union section in rclone.conf, returning 0.0 if unset."""
+    if not os.path.exists(CONFIG_PATH):
+        return 0.0
+    cfg = configparser.ConfigParser()
+    cfg.read(CONFIG_PATH, encoding="utf-8")
+    if union_section not in cfg:
+        return 0.0
+    sec = cfg[union_section]
+    if sec.get("type", "") != "union":
+        return 0.0
+    return _parse_rclone_size_gb(sec.get("min_free_space", ""))
+
+
 def parse_union_upstreams(union_section: str) -> list:
     """Read upstreams defined in a union or alias remote from rclone.conf"""
     if not os.path.exists(CONFIG_PATH):
@@ -180,57 +215,86 @@ def parse_union_upstreams(union_section: str) -> list:
                 remotes.append(remote)
     return remotes
 
-def check_remote_quota(remote: str) -> dict:
-    """Run `rclone about <remote>: --json` to get quota and health. Supports backends without quota (e.g. WebDAV/115)."""
+
+def _error_quota_result(remote: str, error: str) -> dict:
+    """Return standardized ERROR quota payload for a remote."""
+    return {
+        "remote": remote,
+        "status": "ERROR",
+        "error": error,
+        "total_gb": 0,
+        "used_gb": 0,
+        "free_gb": 0,
+    }
+
+
+def _run_rclone_about_with_retry(remote: str, max_attempts: int = 3) -> tuple[subprocess.CompletedProcess | None, str]:
+    """Execute `rclone about` with fail-fast network timeouts and retry backoff against transient API hiccups."""
     cmd = [
         "rclone", "about", f"{remote}:",
         "--json",
-        f"--config={CONFIG_PATH}"
+        "--contimeout=10s",
+        "--timeout=20s",
+        "--retries=1",
+        f"--config={CONFIG_PATH}",
     ]
+    last_error = ""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            if res.returncode == 0:
+                return res, ""
+            last_error = res.stderr.strip() or "Unknown error / Auth failed"
+            if "invalid_grant" in last_error.lower():
+                return None, last_error
+        except subprocess.TimeoutExpired:
+            last_error = f"Command '{cmd}' timed out after 25 seconds"
+        except Exception as e:
+            last_error = str(e)
+
+        if attempt < max_attempts:
+            logging.warning(f"rclone about {remote}: attempt {attempt}/{max_attempts} failed ({last_error}), retrying in 3s...")
+            time.sleep(3)
+
+    return None, last_error
+
+
+def check_remote_quota(remote: str) -> dict:
+    """Run `rclone about <remote>: --json` with retries to get quota and health. Supports backends without quota (e.g. WebDAV/115)."""
+    res, err = _run_rclone_about_with_retry(remote)
+    if res is None:
+        return _error_quota_result(remote, err)
+
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if res.returncode != 0:
-            return {
-                "remote": remote,
-                "status": "ERROR",
-                "error": res.stderr.strip() or "Unknown error / Auth failed",
-                "total_gb": 0,
-                "used_gb": 0,
-                "free_gb": 0
-            }
         raw_out = res.stdout.strip()
         data = json.loads(raw_out) if raw_out else {}
 
         # Handle backends that succeed but do not expose quota numbers (e.g. Alist WebDAV for 115)
         if not data or "total" not in data:
-            test_cmd = ["rclone", "lsf", f"{remote}:", "--max-depth", "1", f"--config={CONFIG_PATH}"]
-            t_res = subprocess.run(test_cmd, capture_output=True, text=True, timeout=15)
-            if t_res.returncode == 0:
-                return {
-                    "remote": remote,
-                    "status": "OK",
-                    "error": "",
-                    "total_gb": 96.0 * 1024.0,  # 96 TB
-                    "used_gb": 0.0,
-                    "free_gb": 96.0 * 1024.0,
-                    "quota_unsupported": True
-                }
-            else:
-                return {
-                    "remote": remote,
-                    "status": "ERROR",
-                    "error": t_res.stderr.strip() or "WebDAV 連線無響應",
-                    "total_gb": 0,
-                    "used_gb": 0,
-                    "free_gb": 0
-                }
+            test_cmd = [
+                "rclone", "lsf", f"{remote}:",
+                "--max-depth", "1",
+                "--contimeout=10s",
+                "--timeout=15s",
+                f"--config={CONFIG_PATH}",
+            ]
+            t_res = subprocess.run(test_cmd, capture_output=True, text=True, timeout=20)
+            if t_res.returncode != 0:
+                return _error_quota_result(remote, t_res.stderr.strip() or "WebDAV 連線無響應")
+            return {
+                "remote": remote,
+                "status": "OK",
+                "error": "",
+                "total_gb": 96.0 * 1024.0,  # 96 TB
+                "used_gb": 0.0,
+                "free_gb": 96.0 * 1024.0,
+                "quota_unsupported": True,
+            }
 
         total = data.get("total", 0) / (1024**3)
         used = data.get("used", 0) / (1024**3)
         free = data.get("free", 0) / (1024**3)
-        status = "OK"
-        if free < FREE_THRESHOLD_GB:
-            status = "LOW_SPACE"
+        status = "LOW_SPACE" if free < FREE_THRESHOLD_GB else "OK"
         return {
             "remote": remote,
             "status": status,
@@ -238,17 +302,10 @@ def check_remote_quota(remote: str) -> dict:
             "total_gb": total,
             "used_gb": used,
             "free_gb": free,
-            "quota_unsupported": False
+            "quota_unsupported": False,
         }
     except Exception as e:
-        return {
-            "remote": remote,
-            "status": "ERROR",
-            "error": str(e),
-            "total_gb": 0,
-            "used_gb": 0,
-            "free_gb": 0
-        }
+        return _error_quota_result(remote, str(e))
 
 def get_local_storage_stats(path="/data") -> dict:
     """動態取得本地儲存池 (如 /vol1 掛載至 /data) 容量與使用量"""
@@ -379,8 +436,10 @@ def generate_daily_executive_report(duration_str: str, sync_results: dict, targe
     # 3. 雲端儲存池現況 (緊湊單行化)
     cloud_lines = ["☁️ <b>雲端儲存池 (已用 ｜ 剩餘)</b>"]
     all_clusters_ok = True
+    cluster_stats_map = {}
     for c_name in clusters:
         c_stat = get_cluster_stats(c_name)
+        cluster_stats_map[c_name] = c_stat
         if not c_stat["all_ok"]:
             all_clusters_ok = False
         label = get_cluster_label(c_name)
@@ -447,7 +506,14 @@ def generate_daily_executive_report(duration_str: str, sync_results: dict, targe
         c_ok = sync_results.get(crypt_name, (True, ""))[0]
         c_int = int_clusters.get(crypt_name)
         c_verified = c_int.get("is_ok", True) if c_int else True
-        sub_desc = "Google 5TB" if "gd" in c_name else "M365 5TB"
+        c_stat = cluster_stats_map.get(c_name, {})
+        total_tb = c_stat.get("total_tb", 0)
+        provider_name = "Google" if "gd" in c_name else "M365"
+        if total_tb > 0:
+            cap_str = f"{total_tb:.1f}".rstrip("0").rstrip(".")
+            sub_desc = f"{provider_name} {cap_str}TB"
+        else:
+            sub_desc = provider_name
         badge = " (無損)" if (c_int and c_verified) else ""
         node_str = f"🟢 {sub_desc}{badge}" if (c_ok and c_verified) else "🔴 異常"
         tree_lines.append(f"{branch} {label}：{node_str}")
@@ -481,8 +547,55 @@ def generate_daily_executive_report(duration_str: str, sync_results: dict, targe
     )
     return full_report
 
+def _evaluate_cluster_capacity(cluster_name: str, quotas: list, min_free_gb: float) -> tuple[bool, bool, str]:
+    """
+    Evaluate capacity health at the cluster (pool) level rather than per individual upstream.
+    Accounts that have filled and overflowed under ff/lfs stay valid; warnings and circuit-breakers
+    trigger only when the whole pool's usable capacity is running low or exhausted.
+    Returns: (is_exhausted, is_low_warning, summary_message)
+    """
+    lbl = get_cluster_label(cluster_name)
+    usable_free_gb = sum(max(0.0, q["free_gb"] - min_free_gb) for q in quotas)
+    total_free_gb = sum(q["free_gb"] for q in quotas)
+    all_below_threshold = all(q["free_gb"] < FREE_THRESHOLD_GB for q in quotas)
+
+    if min_free_gb > 0:
+        is_exhausted = usable_free_gb <= 0.0 or all_below_threshold
+        is_low_warning = (not is_exhausted) and (usable_free_gb < FREE_THRESHOLD_GB)
+        metric_gb = usable_free_gb
+        threshold_gb = FREE_THRESHOLD_GB
+        metric_label = f"可寫入空間 (扣除各帳號 {min_free_gb:.0f}G 保留)"
+    else:
+        warning_threshold_gb = FREE_THRESHOLD_GB * 2.0
+        is_exhausted = all_below_threshold or (total_free_gb < FREE_THRESHOLD_GB)
+        is_low_warning = (not is_exhausted) and (total_free_gb < warning_threshold_gb)
+        metric_gb = total_free_gb
+        threshold_gb = warning_threshold_gb
+        metric_label = "剩餘總空間"
+
+    if is_exhausted:
+        if min_free_gb > 0:
+            msg = (
+                f"• <b>{lbl}</b> 儲存池空間已耗盡："
+                f"{len(quotas)} 個帳號剩餘空間皆已達溢流/保護下限 "
+                f"(總剩餘 {total_free_gb:.1f} GB，可寫入 {usable_free_gb:.1f} GB)"
+            )
+        else:
+            msg = f"• <b>{lbl}</b> 儲存池剩餘空間不足：{total_free_gb:.1f} GB (&lt; {FREE_THRESHOLD_GB:.1f} GB)"
+        return True, False, msg
+
+    if is_low_warning:
+        msg = (
+            f"• <b>{lbl}</b> 儲存池{metric_label}告急："
+            f"{metric_gb:.1f} GB (&lt; {threshold_gb:.1f} GB)"
+        )
+        return False, True, msg
+
+    return False, False, ""
+
+
 def run_health_guard() -> tuple[bool, str]:
-    """動態檢查所有已配置的合流池 (OD1, GD1, GD2 等) 之帳號健康與容量"""
+    """動態檢查所有已配置的合流池 (OD1, GD1, GD2 等) 之帳號健康與儲存池容量"""
     clusters = get_all_union_clusters()
     if not clusters:
         msg = "⚠️ <b>【備份配置缺失】</b>\n未在 <code>rclone.conf</code> 中找到任何有效的 <code>*_union</code> 集群，請先完成帳號授權配置！"
@@ -490,8 +603,8 @@ def run_health_guard() -> tuple[bool, str]:
         return False, "CONFIG_MISSING"
 
     critical_errors = []
+    exhausted_clusters = []
     low_space_warnings = []
-    has_healthy_space = False
 
     for c_name in clusters:
         upstreams = parse_union_upstreams(c_name)
@@ -499,15 +612,22 @@ def run_health_guard() -> tuple[bool, str]:
             critical_errors.append(f"• <b>{get_cluster_label(c_name)}</b> 未在 rclone.conf 配置成員帳號")
             continue
         logging.info(f"Checking {c_name} upstreams: {upstreams}")
+        lbl = get_cluster_label(c_name)
+        valid_quotas = []
         for r in upstreams:
             s = check_remote_quota(r)
-            lbl = get_cluster_label(c_name)
             if s["status"] == "ERROR":
                 critical_errors.append(f"• <b>{lbl} [{s['remote']}]</b> 連線異常/失效：{s['error']}")
-            elif s["status"] == "LOW_SPACE":
-                low_space_warnings.append(f"• <b>{lbl} [{s['remote']}]</b> 剩餘容量告急：{s['free_gb']:.1f} GB (&lt; {FREE_THRESHOLD_GB} GB)")
             else:
-                has_healthy_space = True
+                valid_quotas.append(s)
+
+        if valid_quotas:
+            min_free_gb = get_union_min_free_gb(c_name)
+            is_exhausted, is_low_warning, msg = _evaluate_cluster_capacity(c_name, valid_quotas, min_free_gb)
+            if is_exhausted:
+                exhausted_clusters.append(msg)
+            elif is_low_warning:
+                low_space_warnings.append(msg)
 
     if critical_errors:
         alert_msg = (
@@ -518,11 +638,12 @@ def run_health_guard() -> tuple[bool, str]:
         send_telegram(alert_msg)
         return False, "ACCOUNT_ERROR"
 
-    if low_space_warnings and not has_healthy_space:
+    if exhausted_clusters:
+        details = exhausted_clusters + low_space_warnings
         alert_msg = (
             "⚠️ <b>【fnOS 備份系統 - 空間耗盡警報】</b>\n"
-            + "\n".join(low_space_warnings)
-            + f"\n\n📢 <b>請盡快新增 5TB 帳號擴充電腦池！</b>"
+            + "\n".join(details)
+            + "\n\n📢 <b>請盡快新增帳號或清理空間以擴充雲端儲存池！</b>"
         )
         send_telegram(alert_msg)
         return False, "SPACE_EXHAUSTED"
@@ -531,7 +652,7 @@ def run_health_guard() -> tuple[bool, str]:
         notice_msg = (
             "ℹ️ <b>【fnOS 備份系統 - 容量提示】</b>\n"
             + "\n".join(low_space_warnings)
-            + "\n現有其他帳號仍有空間，備份將繼續執行，但建議盡快準備下一個 5TB 帳號。"
+            + "\n儲存池尚有可用餘裕，備份將繼續執行，建議盡快準備擴充容量。"
         )
         send_telegram(notice_msg)
 
