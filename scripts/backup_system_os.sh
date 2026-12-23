@@ -8,6 +8,7 @@ set -e
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 BACKUP_DIR="${BACKUP_DIR:-/mnt/system_backup}"
+OS_BACKUP_WARN_PCT="${OS_BACKUP_WARN_PCT:-80}"
 DATE=$(date +%Y%m%d_%H%M%S)
 ARCHIVE_NAME="fnos_system_backup_${DATE}.tar.zst"
 TARGET_ARCHIVE="${BACKUP_DIR}/${ARCHIVE_NAME}"
@@ -112,10 +113,35 @@ ls -t fnos_system_backup_[0-9]*.tar.zst 2>/dev/null | tail -n +5 | while read -r
     fi
 done
 
+# 確保救援腳本與復原手冊同步留存於備份隨身碟中
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+if [ -f "${SCRIPT_DIR}/restore_system.sh" ]; then
+    if [ ! -f "${BACKUP_DIR}/restore_system.sh" ] || [ "${SCRIPT_DIR}/restore_system.sh" -nt "${BACKUP_DIR}/restore_system.sh" ]; then
+        cp -f "${SCRIPT_DIR}/restore_system.sh" "${BACKUP_DIR}/restore_system.sh"
+        chmod +x "${BACKUP_DIR}/restore_system.sh"
+        echo "ℹ️  已同步最新 restore_system.sh 至 ${BACKUP_DIR}"
+    fi
+fi
+if [ -f "${REPO_ROOT}/RESTORE_GUIDE.md" ]; then
+    if [ ! -f "${BACKUP_DIR}/RESTORE_GUIDE.md" ] || [ "${REPO_ROOT}/RESTORE_GUIDE.md" -nt "${BACKUP_DIR}/RESTORE_GUIDE.md" ]; then
+        cp -f "${REPO_ROOT}/RESTORE_GUIDE.md" "${BACKUP_DIR}/RESTORE_GUIDE.md"
+        echo "ℹ️  已同步最新 RESTORE_GUIDE.md 至 ${BACKUP_DIR}"
+    fi
+fi
+
 # 確保權限相容
 CURRENT_UID=$(id -u 2>/dev/null || echo 1000)
 CURRENT_GID=$(id -g 2>/dev/null || echo 1000)
 chown -R "${CURRENT_UID}:${CURRENT_GID}" "$BACKUP_DIR" 2>/dev/null || true
+
+# 檢查隨身碟空間使用率並於超過告警門檻時輸出醒目警示
+USED_PCT=$(df -P "$BACKUP_DIR" | awk 'NR==2 {gsub(/%/, "", $5); print $5}')
+if [[ "$USED_PCT" =~ ^[0-9]+$ ]] && [ "$USED_PCT" -ge "$OS_BACKUP_WARN_PCT" ]; then
+    echo "================================================================="
+    echo "⚠️  【磁碟空間警戒】備份隨身碟 ($BACKUP_DIR) 使用率已達 ${USED_PCT}% (>= ${OS_BACKUP_WARN_PCT}%)！"
+    echo "    請檢查快照檔案數量或考慮更換更大容量之系統備份隨身碟。"
+    echo "================================================================="
+fi
 
 echo "================================================================="
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] 🎉 系統盤備份成功完成！"

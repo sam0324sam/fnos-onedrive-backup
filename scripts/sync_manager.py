@@ -2,11 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 fnOS 4-3-2 Enterprise Multi-Cloud Direct Backup and Health Guard
-- Phase 0: Docker GFS Snapshots -> Multi-Cloud (GD1, GD2, GD3)
-- Node 1: Local NAS (/vol1) -> gd1_crypt (Google Drive 5TB Primary, XSalsa20 Encrypted)
-- Node 2: Local NAS (/vol1) -> gd2_crypt (Google Drive 5TB Mirror 1, XSalsa20 Encrypted)
-- Node 3: Local NAS (/vol1) -> gd3_crypt (Google Drive 5TB Mirror 2, XSalsa20 Encrypted)
-- Pre-flight Health and Capacity Guard with Telegram Executive Alerting
+- Phase 0: Docker GFS Snapshots (with consistent SQLite backups) -> Multi-Cloud
+- Primary / Mirror Nodes: Dynamic [*_union] discovery (default: GD1 + GD3 + OD1, XSalsa20 Encrypted)
+- Pre-flight Per-Cluster Health and Capacity Guard with Telegram Executive Alerting
 """
 
 import os
@@ -15,12 +13,15 @@ import json
 import time
 import signal
 import logging
+import logging.handlers
 import argparse
 import subprocess
 import configparser
 import re
 import shutil
 import glob
+import sqlite3
+import tempfile
 import threading
 import hashlib
 import random
@@ -36,12 +37,29 @@ TG_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 FREE_THRESHOLD_GB = float(os.environ.get("FREE_THRESHOLD_GB", "100.0"))
 OD_MIN_TOTAL_GB = float(os.environ.get("OD_MIN_TOTAL_GB", "1024.0"))
+LOG_MAX_MB = float(os.environ.get("LOG_MAX_MB", "10.0"))
 SYNC_SCHEDULE_TIME = os.environ.get("SYNC_SCHEDULE_TIME", "02:00")  # HH:MM format
-DEFAULT_DATA_FOLDERS = ["1000", "1001", "1002", "@team"]
+DEFAULT_DATA_FOLDERS = ["1000", "1001", "1002", "1003", "@team"]
+DEFAULT_CLUSTERS = ["gd1_union", "gd3_union", "od1_union"]
 DOCKER_SRC = os.environ.get("DOCKER_SRC", "/docker_src")
 STAGING_DIR = os.path.join(LOG_DIR, "staging")
 SYSTEM_BACKUP_DIR = os.environ.get("SYSTEM_BACKUP_DIR", "/mnt/system_backup")
 DAEMON_START_TIME = time.time()
+
+DOCKER_TAR_EXCLUDES = [
+    "rclone-backup/logs/*",
+    "rclone-backup/.git/*",
+    "rclone-backup/staging/*",
+    "rclone-backup/config/rclone.conf*",
+    "rclone-backup/.env*",
+    "rclone-backup/docker-compose.yml.bak*",
+    "rclone-backup/web-dist/*",
+    "*/cache/*",
+    "*/.cache/*",
+    "*/Crashpad/*",
+]
+SQLITE_HEADER_PREFIX = b"SQLite format 3\x00"
+SQLITE_SKIP_DIRS = {".git", "cache", ".cache", "Crashpad", "staging", "logs", "web-dist"}
 
 def get_backup_targets() -> list:
     """自訂或自動探索 /data 下之備份目錄 (支援環境變數 BACKUP_FOLDERS)"""
@@ -65,14 +83,43 @@ def get_backup_targets() -> list:
 
     return DEFAULT_DATA_FOLDERS
 
+def rotate_log_if_needed(log_path: str, max_bytes: int | None = None) -> bool:
+    """Rotate a log file to '<path>.1' when its size reaches max_bytes."""
+    limit = int(LOG_MAX_MB * 1024 * 1024) if max_bytes is None else max_bytes
+    if limit <= 0 or not os.path.exists(log_path):
+        return False
+    try:
+        if os.path.getsize(log_path) >= limit:
+            backup_path = f"{log_path}.1"
+            os.replace(log_path, backup_path)
+            return True
+    except OSError as e:
+        logging.warning(f"Failed to rotate log file {log_path}: {e}")
+    return False
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    """Redact sensitive tokens from error messages before logging."""
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
 os.makedirs(LOG_DIR, exist_ok=True)
+_MANAGER_LOG_PATH = os.path.join(LOG_DIR, "manager.log")
+rotate_log_if_needed(_MANAGER_LOG_PATH)
 
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s] %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler(os.path.join(LOG_DIR, "manager.log"), encoding="utf-8")
+        logging.handlers.RotatingFileHandler(
+            _MANAGER_LOG_PATH,
+            maxBytes=max(1, int(LOG_MAX_MB * 1024 * 1024)),
+            backupCount=1,
+            encoding="utf-8",
+        ),
     ]
 )
 
@@ -184,6 +231,45 @@ def is_onedrive_remote(remote: str) -> bool:
         if remote in cfg:
             return cfg[remote].get("type", "").strip().lower() == "onedrive"
     return remote.lower().startswith("od")
+
+
+def get_cluster_backend_types(cluster_or_crypt: str) -> set[str]:
+    """Inspect rclone.conf to determine underlying remote backend types for a cluster/crypt."""
+    if not os.path.exists(CONFIG_PATH):
+        return set()
+    clean = cluster_or_crypt.rstrip(":")
+    union_section = clean.replace("_crypt", "_union") if clean.endswith("_crypt") else clean
+    if not union_section.endswith("_union"):
+        union_section = f"{union_section}_union"
+
+    upstreams = parse_union_upstreams(union_section)
+    if not upstreams:
+        return set()
+    cfg = configparser.ConfigParser()
+    cfg.read(CONFIG_PATH, encoding="utf-8")
+    types = set()
+    for remote in upstreams:
+        if remote in cfg:
+            rtype = cfg[remote].get("type", "").strip().lower()
+            if rtype:
+                types.add(rtype)
+    return types
+
+
+def is_google_drive_cluster(cluster_or_crypt: str) -> bool:
+    """Return True only when the cluster's underlying backend is Google Drive ('drive')."""
+    backend_types = get_cluster_backend_types(cluster_or_crypt)
+    if backend_types:
+        return "drive" in backend_types
+    clean = cluster_or_crypt.rstrip(":").replace("_crypt", "").replace("_union", "")
+    return clean.lower().startswith("gd")
+
+
+def get_rclone_backend_flags(cluster_or_crypt: str) -> list[str]:
+    """Return backend-specific rclone transfer flags (e.g. --drive-chunk-size only for Google Drive)."""
+    if is_google_drive_cluster(cluster_or_crypt):
+        return ["--drive-chunk-size=64M"]
+    return []
 
 
 def get_union_min_free_gb(union_section: str) -> float:
@@ -346,16 +432,16 @@ def get_cluster_label(name: str) -> str:
     return clean.upper()
 
 def get_all_union_clusters() -> list:
-    """自動從 rclone.conf 中搜尋所有合流池/集群 (動態支援 GD1, GD2, GD3 等)"""
+    """自動從 rclone.conf 中搜尋所有合流池/集群 (動態支援 GD1, GD3, OD1 等)"""
     if not os.path.exists(CONFIG_PATH):
-        return ["gd1_union", "gd2_union", "gd3_union"]
+        return list(DEFAULT_CLUSTERS)
     cfg = configparser.ConfigParser()
     cfg.read(CONFIG_PATH, encoding="utf-8")
     clusters = []
     for sec in cfg.sections():
         if sec.endswith("_union"):
             clusters.append(sec)
-    return clusters if clusters else ["gd1_union", "gd2_union", "gd3_union"]
+    return clusters if clusters else list(DEFAULT_CLUSTERS)
 
 def get_cluster_stats(cluster_name: str) -> dict:
     """動態計算單一雲端合流池內所有帳號之總量、已用、剩餘與健康狀態"""
@@ -610,40 +696,93 @@ def _evaluate_cluster_capacity(cluster_name: str, quotas: list, min_free_gb: flo
     return False, False, ""
 
 
-def run_health_guard() -> tuple[bool, str]:
-    """動態檢查所有已配置的合流池 (OD1, GD1, GD2 等) 之帳號健康與儲存池容量"""
+def assess_clusters_health() -> dict:
+    """
+    Evaluate every configured *_union cluster independently and return structured results.
+    Supports both strict all-cluster checks (run_health_guard) and per-cluster isolation
+    for backups (run_health_guard_for_backup).
+    """
     clusters = get_all_union_clusters()
     if not clusters:
-        msg = "⚠️ <b>【備份配置缺失】</b>\n未在 <code>rclone.conf</code> 中找到任何有效的 <code>*_union</code> 集群，請先完成帳號授權配置！"
-        send_telegram(msg)
-        return False, "CONFIG_MISSING"
+        return {
+            "clusters": [],
+            "healthy_clusters": [],
+            "skipped_clusters": {},
+            "critical_errors": [],
+            "exhausted_clusters": [],
+            "low_space_warnings": [],
+            "status": "CONFIG_MISSING",
+        }
 
+    healthy_clusters = []
+    skipped_clusters = {}
     critical_errors = []
     exhausted_clusters = []
     low_space_warnings = []
 
     for c_name in clusters:
         upstreams = parse_union_upstreams(c_name)
-        if not upstreams:
-            critical_errors.append(f"• <b>{get_cluster_label(c_name)}</b> 未在 rclone.conf 配置成員帳號")
-            continue
-        logging.info(f"Checking {c_name} upstreams: {upstreams}")
         lbl = get_cluster_label(c_name)
+        if not upstreams:
+            critical_errors.append(f"• <b>{lbl}</b> 未在 rclone.conf 配置成員帳號")
+            skipped_clusters[c_name] = "未配置成員帳號"
+            continue
+
+        logging.info(f"Checking {c_name} upstreams: {upstreams}")
         valid_quotas = []
+        cluster_errors = []
         for r in upstreams:
             s = check_remote_quota(r)
             if s["status"] == "ERROR":
-                critical_errors.append(f"• <b>{lbl} [{s['remote']}]</b> 連線異常/失效：{s['error']}")
+                err_line = f"• <b>{lbl} [{s['remote']}]</b> 連線異常/失效：{s['error']}"
+                critical_errors.append(err_line)
+                cluster_errors.append(f"{s['remote']} 異常")
             else:
                 valid_quotas.append(s)
 
-        if valid_quotas:
-            min_free_gb = get_union_min_free_gb(c_name)
-            is_exhausted, is_low_warning, msg = _evaluate_cluster_capacity(c_name, valid_quotas, min_free_gb)
-            if is_exhausted:
-                exhausted_clusters.append(msg)
-            elif is_low_warning:
+        if cluster_errors:
+            skipped_clusters[c_name] = "帳號異常: " + ", ".join(cluster_errors)
+            continue
+
+        min_free_gb = get_union_min_free_gb(c_name)
+        is_exhausted, is_low_warning, msg = _evaluate_cluster_capacity(c_name, valid_quotas, min_free_gb)
+        if is_exhausted:
+            exhausted_clusters.append(msg)
+            skipped_clusters[c_name] = "儲存池空間耗盡"
+        else:
+            if is_low_warning:
                 low_space_warnings.append(msg)
+            healthy_clusters.append(c_name)
+
+    if critical_errors:
+        status = "ACCOUNT_ERROR"
+    elif exhausted_clusters:
+        status = "SPACE_EXHAUSTED"
+    else:
+        status = "READY"
+
+    return {
+        "clusters": clusters,
+        "healthy_clusters": healthy_clusters,
+        "skipped_clusters": skipped_clusters,
+        "critical_errors": critical_errors,
+        "exhausted_clusters": exhausted_clusters,
+        "low_space_warnings": low_space_warnings,
+        "status": status,
+    }
+
+
+def run_health_guard() -> tuple[bool, str]:
+    """動態檢查所有已配置的合流池 (GD1, GD3, OD1 等) 之帳號健康與儲存池容量"""
+    assessment = assess_clusters_health()
+    if assessment["status"] == "CONFIG_MISSING":
+        msg = "⚠️ <b>【備份配置缺失】</b>\n未在 <code>rclone.conf</code> 中找到任何有效的 <code>*_union</code> 集群，請先完成帳號授權配置！"
+        send_telegram(msg)
+        return False, "CONFIG_MISSING"
+
+    critical_errors = assessment["critical_errors"]
+    exhausted_clusters = assessment["exhausted_clusters"]
+    low_space_warnings = assessment["low_space_warnings"]
 
     if critical_errors:
         alert_msg = (
@@ -674,6 +813,68 @@ def run_health_guard() -> tuple[bool, str]:
 
     return True, "READY"
 
+
+def run_health_guard_for_backup() -> tuple[list[str], dict[str, str], str]:
+    """
+    Per-cluster isolated health guard for backup execution:
+    - If ALL clusters fail, sends critical/exhausted alert and halts completely.
+    - If SOME clusters fail while others remain healthy, sends a partial-degradation
+      alert and returns healthy clusters so backups proceed without total outage.
+    Returns: (healthy_clusters, skipped_clusters, status)
+    """
+    assessment = assess_clusters_health()
+    status = assessment["status"]
+    healthy = assessment["healthy_clusters"]
+    skipped = assessment["skipped_clusters"]
+    critical_errors = assessment["critical_errors"]
+    exhausted_clusters = assessment["exhausted_clusters"]
+    low_space_warnings = assessment["low_space_warnings"]
+
+    if status == "CONFIG_MISSING":
+        msg = "⚠️ <b>【備份配置缺失】</b>\n未在 <code>rclone.conf</code> 中找到任何有效的 <code>*_union</code> 集群，請先完成帳號授權配置！"
+        send_telegram(msg)
+        return [], {}, "CONFIG_MISSING"
+
+    if not healthy:
+        if critical_errors:
+            details = critical_errors + exhausted_clusters
+            alert_msg = (
+                "🚨 <b>【fnOS 備份系統 - 全集群帳號異常告警】</b>\n"
+                + "\n".join(details)
+                + "\n\n⛔ <b>處置：</b>所有雲端集群均不可用，備份任務已暫停。"
+            )
+            send_telegram(alert_msg)
+            return [], skipped, "ACCOUNT_ERROR"
+        details = exhausted_clusters + low_space_warnings
+        alert_msg = (
+            "⚠️ <b>【fnOS 備份系統 - 全集群空間耗盡警報】</b>\n"
+            + "\n".join(details)
+            + "\n\n📢 <b>所有雲端儲存池空間均已耗盡，備份任務已暫停！</b>"
+        )
+        send_telegram(alert_msg)
+        return [], skipped, "SPACE_EXHAUSTED"
+
+    if skipped:
+        healthy_labels = ", ".join(get_cluster_label(c) for c in healthy)
+        details = critical_errors + exhausted_clusters + low_space_warnings
+        alert_msg = (
+            "⚠️ <b>【fnOS 備份系統 - 部分集群熔斷隔離】</b>\n"
+            + "\n".join(details)
+            + f"\n\n🛡️ <b>處置：</b>已隔離異常集群，其餘健康集群 (<b>{healthy_labels}</b>) 將繼續執行備份。"
+        )
+        send_telegram(alert_msg)
+        return healthy, skipped, "PARTIAL"
+
+    if low_space_warnings:
+        notice_msg = (
+            "ℹ️ <b>【fnOS 備份系統 - 容量提示】</b>\n"
+            + "\n".join(low_space_warnings)
+            + "\n儲存池尚有可用餘裕，備份將繼續執行，建議盡快準備擴充容量。"
+        )
+        send_telegram(notice_msg)
+
+    return healthy, {}, "READY"
+
 # ================= Canary Data Integrity Verification Engine =================
 def calculate_local_file_sha256(file_path: str) -> str:
     """計算本地檔案的 SHA-256 雜湊基準值 (以 64KB 分塊讀取)"""
@@ -691,27 +892,71 @@ def stream_remote_file_sha256(remote_crypt: str, rel_path: str, timeout: int = 4
     """
     零硬碟磨損：透過 rclone cat 內存串流讀取雲端解密後的明文資料並即時計算 SHA-256
     - 同時驗證了：雲端檔案存在性 + XSalsa20 金鑰解密能力 + 跨雲位元無損一致性
+    - 使用背景 threading.Timer 強制超時終止卡死進程，避免 stdout.read() 永久阻塞
     """
     cmd = [
         "rclone", "cat",
         f"{remote_crypt}:{rel_path}",
         f"--config={CONFIG_PATH}"
     ]
+    proc = None
+    timer = None
+    timed_out = threading.Event()
+
+    def _kill_on_timeout():
+        timed_out.set()
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        timer = threading.Timer(timeout, _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+
         h = hashlib.sha256()
-        while chunk := proc.stdout.read(65536):
-            h.update(chunk)
-        proc.wait(timeout=timeout)
+        if proc.stdout is not None:
+            while chunk := proc.stdout.read(65536):
+                h.update(chunk)
+        proc.wait(timeout=max(1, timeout))
+
+        if timed_out.is_set():
+            return False, "串流下載解密超時"
         if proc.returncode != 0:
-            err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+            err = proc.stderr.read().decode("utf-8", errors="ignore").strip() if proc.stderr else ""
             return False, f"讀取失敗 ({err[:60]})" if err else "檔案不存在或讀取異常"
         return True, h.hexdigest()
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
         return False, "串流下載解密超時"
     except Exception as e:
+        if timed_out.is_set():
+            return False, "串流下載解密超時"
         return False, f"異常: {str(e)[:50]}"
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if proc is not None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
 
 def sample_candidate_files(sample_count: int = 10, min_size: int = 10 * 1024, max_size: int = 20 * 1024 * 1024) -> list:
     """
@@ -750,11 +995,11 @@ def sample_candidate_files(sample_count: int = 10, min_size: int = 10 * 1024, ma
     sampled = random.sample(candidates, min(sample_count, len(candidates)))
     return sampled
 
-def run_data_integrity_verification(sample_count: int = 10) -> dict:
+def run_data_integrity_verification(sample_count: int = 10, target_clusters: list[str] | None = None) -> dict:
     """
     執行端到端金絲雀完整性抽樣比對：
     1. 隨機選取 10 個代表性小檔案並計算本地 SHA-256
-    2. 並行從各雲端加密池 (OD1, GD1, GD2) 即時串流解密計算 SHA-256
+    2. 並行從各雲端加密池 (GD1, GD3, OD1 等) 即時串流解密計算 SHA-256
     3. 逐位元比對本地與雲端 Hash，統計一致率
     """
     logging.info(f"=== Starting Canary Data Integrity Verification (Sample: {sample_count}) ===")
@@ -776,7 +1021,7 @@ def run_data_integrity_verification(sample_count: int = 10) -> dict:
     if not baseline:
         return {"all_ok": True, "samples_count": 0, "clusters": {}, "summary": "本地基準計算失敗"}
 
-    clusters = get_all_union_clusters()
+    clusters = target_clusters if target_clusters is not None else get_all_union_clusters()
     cluster_results = {}
     overall_ok = True
 
@@ -882,11 +1127,113 @@ def prune_gfs_snapshots(remote_dir: str):
             ]
             subprocess.run(del_cmd)
 
-def execute_docker_gfs_backup() -> tuple[bool, str]:
+def _is_sqlite_file(file_path: str) -> bool:
+    """Return True if file has a valid SQLite 3 magic header."""
+    try:
+        with open(file_path, "rb") as f:
+            header = f.read(len(SQLITE_HEADER_PREFIX))
+        return header == SQLITE_HEADER_PREFIX
+    except OSError:
+        return False
+
+
+def snapshot_sqlite_databases(src_root: str, staging_sqlite_dir: str) -> list[str]:
     """
-    1. 打包 /docker_src 排除無效暫存與日誌
-    2. 動態分發快照至所有啟用之雲端加密目錄 (如 od1_crypt, gd1_crypt, gd2_crypt)
-    3. 執行 GFS (14天日備份 + 8週週備份 + 12個月月備份) 生命週期修剪
+    Discover *.sqlite3 / *.db files under src_root (skipping cache/logs/.git/staging)
+    and create point-in-time consistent read-only backups via sqlite3.Connection.backup().
+    Returns relative POSIX paths of databases successfully snapshotted into staging_sqlite_dir.
+    Non-SQLite .db files or failed backups log a warning and fall back to normal tar inclusion.
+    """
+    snapshotted = []
+    if not os.path.isdir(src_root):
+        return snapshotted
+
+    for root, dirs, files in os.walk(src_root):
+        dirs[:] = [d for d in sorted(dirs) if d not in SQLITE_SKIP_DIRS]
+        for fname in sorted(files):
+            lower = fname.lower()
+            if not (lower.endswith(".sqlite3") or lower.endswith(".db")):
+                continue
+            full_path = os.path.join(root, fname)
+            rel_path = os.path.relpath(full_path, src_root).replace("\\", "/")
+
+            if not _is_sqlite_file(full_path):
+                logging.warning(f"Skipping non-SQLite database file for live snapshot (will tar normally): {rel_path}")
+                continue
+
+            dst_path = os.path.join(staging_sqlite_dir, *rel_path.split("/"))
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            src_conn = None
+            dst_conn = None
+            try:
+                uri_path = urllib.parse.quote(full_path.replace("\\", "/"), safe="/:")
+                src_conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=15)
+                dst_conn = sqlite3.connect(dst_path)
+                src_conn.backup(dst_conn)
+                dst_conn.commit()
+                snapshotted.append(rel_path)
+                logging.info(f"Created consistent SQLite snapshot: {rel_path}")
+            except Exception as e:
+                logging.warning(f"SQLite backup failed for {rel_path}, falling back to raw file tar: {e}")
+                if os.path.exists(dst_path):
+                    try:
+                        os.remove(dst_path)
+                    except OSError:
+                        pass
+            finally:
+                if dst_conn is not None:
+                    try:
+                        dst_conn.close()
+                    except Exception:
+                        pass
+                if src_conn is not None:
+                    try:
+                        src_conn.close()
+                    except Exception:
+                        pass
+
+    return snapshotted
+
+
+def build_docker_tar_command(
+    staging_archive: str,
+    docker_src: str,
+    sqlite_staging_dir: str | None = None,
+    sqlite_rel_paths: list[str] | None = None,
+) -> list[str]:
+    """Build tar command excluding secrets and live SQLite files while including staged consistent SQLite copies."""
+    tar_cmd = [
+        "tar",
+        "--warning=no-file-changed",
+        "-czf", staging_archive,
+    ]
+    for pattern in DOCKER_TAR_EXCLUDES:
+        tar_cmd.append(f"--exclude={pattern}")
+
+    # Anchor live SQLite excludes with './' so GNU tar excludes them from '-C docker_src .'
+    # while still including the staged consistent copies passed without './' from sqlite_staging_dir.
+    for rel in (sqlite_rel_paths or []):
+        clean_rel = rel.lstrip("./")
+        tar_cmd.append(f"--exclude=./{clean_rel}")
+        tar_cmd.append(f"--exclude=./{clean_rel}-wal")
+        tar_cmd.append(f"--exclude=./{clean_rel}-shm")
+        tar_cmd.append(f"--exclude=./{clean_rel}-journal")
+
+    tar_cmd.extend(["-C", docker_src, "."])
+
+    if sqlite_staging_dir and sqlite_rel_paths:
+        tar_cmd.extend(["-C", sqlite_staging_dir])
+        for rel in sqlite_rel_paths:
+            tar_cmd.append(rel.lstrip("./"))
+
+    return tar_cmd
+
+
+def execute_docker_gfs_backup(target_clusters: list[str] | None = None) -> tuple[bool, str]:
+    """
+    1. 針對活躍 SQLite 資料庫建立一致性快照，並打包 /docker_src (排除敏感憑證、暫存與日誌)
+    2. 動態分發快照至指定或所有啟用之健康雲端加密目錄 (如 gd1_crypt, gd3_crypt, od1_crypt)
+    3. 執行 GFS (14天日備份 + 10週週日備份 + 12個月月備份) 生命週期修剪
     """
     if not os.path.exists(DOCKER_SRC):
         logging.info(f"Docker source path {DOCKER_SRC} not found, skipping docker backup.")
@@ -896,67 +1243,69 @@ def execute_docker_gfs_backup() -> tuple[bool, str]:
     today_str = datetime.now().strftime("%Y%m%d")
     archive_name = f"docker_snapshot_{today_str}.tar.gz"
     staging_archive = os.path.join(STAGING_DIR, archive_name)
+    sqlite_staging_dir = tempfile.mkdtemp(prefix="sqlite_snap_", dir=STAGING_DIR)
 
-    logging.info(f"Creating Docker GFS archive: {archive_name}...")
-    tar_cmd = [
-        "tar", "-czf", staging_archive,
-        "-C", DOCKER_SRC,
-        "--exclude=rclone-backup/logs/*",
-        "--exclude=rclone-backup/.git/*",
-        "--exclude=rclone-backup/staging/*",
-        "--exclude=*/cache/*",
-        "--exclude=*/.cache/*",
-        "--exclude=*/Crashpad/*",
-        "."
-    ]
-    res_tar = subprocess.run(tar_cmd, capture_output=True, text=True)
-    if res_tar.returncode != 0:
-        err = res_tar.stderr.strip() or "Tar command failed"
-        logging.error(f"Failed to create docker archive: {err}")
-        return False, f"打包失敗: {err}"
+    try:
+        sqlite_rel_paths = snapshot_sqlite_databases(DOCKER_SRC, sqlite_staging_dir)
+        logging.info(f"Creating Docker GFS archive: {archive_name} (consistent SQLite DBs: {len(sqlite_rel_paths)})...")
+        tar_cmd = build_docker_tar_command(
+            staging_archive=staging_archive,
+            docker_src=DOCKER_SRC,
+            sqlite_staging_dir=sqlite_staging_dir if sqlite_rel_paths else None,
+            sqlite_rel_paths=sqlite_rel_paths,
+        )
+        res_tar = subprocess.run(tar_cmd, capture_output=True, text=True)
+        if res_tar.returncode == 1:
+            logging.warning(
+                f"Docker tar completed with exit code 1 (live files changed during read): {res_tar.stderr.strip()}"
+            )
+        elif res_tar.returncode != 0:
+            err = res_tar.stderr.strip() or f"Tar command failed (exit {res_tar.returncode})"
+            logging.error(f"Failed to create docker archive: {err}")
+            return False, f"打包失敗: {err}"
 
-    archive_size_mb = os.path.getsize(staging_archive) / (1024 * 1024)
-    logging.info(f"Docker archive created successfully ({archive_size_mb:.1f} MB). Uploading to multi-cloud...")
+        archive_size_mb = os.path.getsize(staging_archive) / (1024 * 1024)
+        logging.info(f"Docker archive created successfully ({archive_size_mb:.1f} MB). Uploading to multi-cloud...")
 
-    # 本地直接分發快照至所有啟用之雲端加密目錄
-    clusters = get_all_union_clusters()
-    destinations = []
-    for c in clusters:
-        c_crypt = c.replace("_union", "_crypt")
-        destinations.append((f"{c_crypt}:docker_snapshots/", get_cluster_label(c)))
+        clusters = target_clusters if target_clusters is not None else get_all_union_clusters()
+        destinations = []
+        for c in clusters:
+            c_crypt = c.replace("_union", "_crypt")
+            destinations.append((c, f"{c_crypt}:docker_snapshots/", get_cluster_label(c)))
 
-    upload_success = True
-    for dst, label in destinations:
-        upload_cmd = [
-            "rclone", "copy", staging_archive, dst,
-            f"--config={CONFIG_PATH}",
-            "--drive-chunk-size=64M",
-            "--fast-list",
-            "-v"
-        ]
-        res_upload = subprocess.run(upload_cmd, capture_output=True, text=True)
-        if res_upload.returncode != 0:
-            err = res_upload.stderr.strip() or f"Upload to {dst} failed"
-            logging.error(f"Failed to upload docker snapshot to {label} ({dst}): {err}")
-            upload_success = False
-        else:
-            logging.info(f"Docker snapshot uploaded to {label} ({dst}) successfully.")
+        upload_success = True
+        for cluster_name, dst, label in destinations:
+            upload_cmd = [
+                "rclone", "copy", staging_archive, dst,
+                f"--config={CONFIG_PATH}",
+                "--fast-list",
+                *get_rclone_backend_flags(cluster_name),
+                "-v"
+            ]
+            res_upload = subprocess.run(upload_cmd, capture_output=True, text=True)
+            if res_upload.returncode != 0:
+                err = res_upload.stderr.strip() or f"Upload to {dst} failed"
+                logging.error(f"Failed to upload docker snapshot to {label} ({dst}): {err}")
+                upload_success = False
+            else:
+                logging.info(f"Docker snapshot uploaded to {label} ({dst}) successfully.")
 
-    if os.path.exists(staging_archive):
-        try:
-            os.remove(staging_archive)
-        except Exception:
-            pass
+        # 執行健康集群 GFS 梯次清理
+        for c in clusters:
+            c_crypt = c.replace("_union", "_crypt")
+            prune_gfs_snapshots(f"{c_crypt}:docker_snapshots")
 
-    # 執行多集群 GFS 梯次清理
-    for c in clusters:
-        c_crypt = c.replace("_union", "_crypt")
-        prune_gfs_snapshots(f"{c_crypt}:docker_snapshots")
+        if not upload_success:
+            return False, "部分雲端快照上傳失敗"
 
-    if not upload_success:
-        return False, "部分雲端快照上傳失敗"
-
-    return True, f"✅ 已封存 ({archive_size_mb:.1f} MB, GFS 階梯保留中)"
+        return True, f"✅ 已封存 ({archive_size_mb:.1f} MB, GFS 階梯保留中)"
+    finally:
+        if os.path.exists(staging_archive):
+            try:
+                os.remove(staging_archive)
+            except OSError:
+                pass
+        shutil.rmtree(sqlite_staging_dir, ignore_errors=True)
 
 # ================= Real-time Status & Telegram Interactive Bot =================
 def is_rclone_running_for(folder: str, target_crypt: str) -> bool:
@@ -1131,9 +1480,13 @@ def generate_realtime_status_report() -> str:
                 space_str = f" (剩 {free_gb:.1f} GB / {total_gb:.1f} GB)"
             except Exception:
                 space_str = ""
+            efi_ok = os.path.isfile(os.path.join(SYSTEM_BACKUP_DIR, "efi_boot.img"))
+            restore_ok = os.path.isfile(os.path.join(SYSTEM_BACKUP_DIR, "restore_system.sh"))
+            efi_status = "✅" if efi_ok else "❌ 缺失"
+            restore_status = "✅" if restore_ok else "❌ 缺失"
             lines.append(f"• 狀態：🟢 <b>已掛載就緒</b>{space_str}")
             lines.append(f"• 最新快照：<b>{sz}</b> (<code>{mtime}</code>)")
-            lines.append("• 救援資源：✅ efi_boot.img ｜ ✅ 一鍵還原腳本")
+            lines.append(f"• 救援資源：{efi_status} efi_boot.img ｜ {restore_status} restore_system.sh")
             lines.append("• 排程週期：每週日 03:00 自動備份 (保留 4 份)")
         else:
             lines.append("• 狀態：🟡 隨身碟已掛載，尚未建立快照檔")
@@ -1186,12 +1539,13 @@ def generate_realtime_status_report() -> str:
         pass
 
     try:
-        data_path = "/vol1" if os.path.exists("/vol1") else "/data"
+        nas_dir_disp = os.environ.get("NAS_DATA_DIR", "/vol1")
+        data_path = "/data" if os.path.exists("/data") else nas_dir_disp
         if os.path.exists(data_path):
             du_data = shutil.disk_usage(data_path)
             free_tb = du_data.free / (1024 * 1024 * 1024 * 1024)
             total_tb = du_data.total / (1024 * 1024 * 1024 * 1024)
-            lines.append(f"• 本地儲存池 ({data_path})：剩餘 {free_tb:.2f} TB / {total_tb:.2f} TB")
+            lines.append(f"• 本地儲存池 ({nas_dir_disp})：剩餘 {free_tb:.2f} TB / {total_tb:.2f} TB")
     except Exception:
         pass
 
@@ -1202,7 +1556,7 @@ def telegram_command_listener():
     背景常駐線程：長輪詢監聽 Telegram 互動指令與回調按鈕
     - 支援文字指令：/status, /progress, 進度, 狀態, 速度, 戰報, 即時進度
     - 支援回調按鈕：refresh_status (就地平滑更新訊息)
-    - 安全防護：嚴格校驗 sender_id == TG_CHAT_ID (1004669639)
+    - 安全防護：嚴格校驗 sender_id == TG_CHAT_ID
     """
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         logging.warning("Telegram token or chat id missing, command listener not started.")
@@ -1210,6 +1564,7 @@ def telegram_command_listener():
 
     logging.info("Telegram interactive command listener thread started.")
     offset = 0
+    last_err_log_time = 0.0
 
     # 清空過期請求，避免重啟後重複觸發
     try:
@@ -1219,7 +1574,7 @@ def telegram_command_listener():
             if data.get("ok") and data.get("result"):
                 offset = data["result"][-1]["update_id"] + 1
     except Exception as e:
-        logging.warning(f"Failed to initialize Telegram update offset: {e}")
+        logging.warning(f"Failed to initialize Telegram update offset: {_redact_secret(str(e), TG_BOT_TOKEN)}")
 
     valid_keywords = {"/status", "/progress", "status", "progress", "進度", "狀態", "速度", "戰報", "即時進度"}
 
@@ -1235,6 +1590,7 @@ def telegram_command_listener():
                 if not data.get("ok"):
                     time.sleep(5)
                     continue
+                last_err_log_time = 0.0
 
                 for item in data.get("result", []):
                     update_id = item["update_id"]
@@ -1281,6 +1637,10 @@ def telegram_command_listener():
                             send_telegram(report, reply_markup=STATUS_KEYBOARD)
 
         except Exception as e:
+            now_ts = time.time()
+            if now_ts - last_err_log_time >= 60.0:
+                logging.warning(f"Telegram listener polling error: {_redact_secret(str(e), TG_BOT_TOKEN)}")
+                last_err_log_time = now_ts
             time.sleep(3)
 
 def sync_local_to_cloud(target_crypt: str, cloud_label: str, targets: list, log_prefix: str) -> tuple[bool, str]:
@@ -1288,11 +1648,12 @@ def sync_local_to_cloud(target_crypt: str, cloud_label: str, targets: list, log_
     通用本地直接串流加密同步 (Direct Local-to-Cloud Stream Sync)
     - 來源：本地 /data/{folder} (讀取本地 RAID 10，零 API 往返延遲)
     - 目的：{target_crypt}:{folder} (內存 XSalsa20 即時串流加密)
-    - 參數：高並發流式直傳 (--transfers=4, --checkers=8, --tpslimit=10, --fast-list, --drive-chunk-size=64M)
+    - 參數：高並發流式直傳 (--transfers=4, --checkers=8, --tpslimit=10, --fast-list，Google Drive 附加 --drive-chunk-size=64M)
     """
     logging.info(f"=== Starting Direct Local -> {target_crypt} ({cloud_label}) Sync ===")
     all_success = True
     failed_folders = []
+    backend_flags = get_rclone_backend_flags(target_crypt)
 
     for folder in targets:
         src_path = f"/data/{folder}"
@@ -1307,6 +1668,8 @@ def sync_local_to_cloud(target_crypt: str, cloud_label: str, targets: list, log_
             logging.warning(f"Sync for {src_path} -> {dst_remote} is already running in background. Skipping duplicate spawn.")
             continue
 
+        rotate_log_if_needed(log_file)
+
         cmd = [
             "rclone", "copy", src_path, dst_remote,
             f"--config={CONFIG_PATH}",
@@ -1314,7 +1677,7 @@ def sync_local_to_cloud(target_crypt: str, cloud_label: str, targets: list, log_
             "--checkers=8",
             "--tpslimit=10",
             "--fast-list",
-            "--drive-chunk-size=64M",
+            *backend_flags,
             "--exclude=.@#local/**",
             "--exclude=thumb/**",
             "--exclude=.recycle/**",
@@ -1337,29 +1700,32 @@ def sync_local_to_cloud(target_crypt: str, cloud_label: str, targets: list, log_
 
 # ================= Sync Logic =================
 def execute_backup():
-    """執行全流程備份：Docker GFS 多雲分發 + 本地多雲並行直傳 (動態支援 OD1, GD1, GD2 等)"""
+    """執行全流程備份：Docker GFS 多雲分發 + 本地多雲並行直傳 (支援單集群熔斷隔離，動態支援 GD1, GD3, OD1 等)"""
     logging.info("Starting Direct Multi-Cloud Backup Workflow...")
     start_time = time.time()
 
-    # 1. Health Guard Pre-check
-    can_proceed, status = run_health_guard()
-    if not can_proceed:
-        logging.warning(f"Health guard blocked backup with status: {status}")
+    # 1. Per-cluster Health Guard Pre-check
+    healthy_clusters, skipped_clusters, status = run_health_guard_for_backup()
+    if not healthy_clusters:
+        logging.warning(f"Health guard blocked all clusters with status: {status}")
         return
 
-    # 2. Phase 0: Docker GFS Snapshot (直接分發給所有雲)
-    logging.info("=== Phase 0: Starting Docker GFS Snapshot ===")
-    docker_success, docker_msg = execute_docker_gfs_backup()
+    # 2. Phase 0: Docker GFS Snapshot (僅分發給健康集群)
+    logging.info(f"=== Phase 0: Starting Docker GFS Snapshot ({', '.join(healthy_clusters)}) ===")
+    docker_success, docker_msg = execute_docker_gfs_backup(target_clusters=healthy_clusters)
 
     targets = get_backup_targets()
     logging.info(f"Discovered backup target folders: {targets}")
 
-    clusters = get_all_union_clusters()
-    logging.info(f"=== Starting Concurrent Direct Sync to Multi-Cloud ({', '.join(clusters)}) ===")
+    logging.info(f"=== Starting Concurrent Direct Sync to Multi-Cloud ({', '.join(healthy_clusters)}) ===")
     sync_results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(clusters))) as executor:
+    for skipped_cluster, reason in skipped_clusters.items():
+        skipped_crypt = skipped_cluster.replace("_union", "_crypt")
+        sync_results[skipped_crypt] = (False, f"⛔ 已熔斷略過 ({reason})")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(healthy_clusters))) as executor:
         future_map = {}
-        for c in clusters:
+        for c in healthy_clusters:
             prefix = c.replace("_union", "")
             crypt_name = f"{prefix}_crypt"
             label = get_cluster_label(c)
@@ -1374,9 +1740,9 @@ def execute_backup():
             except Exception as e:
                 sync_results[crypt_name] = (False, f"❌ 異常: {e}")
 
-    # 3. Phase 2: Canary Data Integrity Verification (隨機金絲雀完整性抽樣)
+    # 3. Phase 2: Canary Data Integrity Verification (僅檢驗健康集群)
     logging.info("=== Phase 2: Running Canary Data Integrity Verification ===")
-    integrity_results = run_data_integrity_verification(sample_count=10)
+    integrity_results = run_data_integrity_verification(sample_count=10, target_clusters=healthy_clusters)
 
     duration = int(time.time() - start_time)
     duration_str = f"{duration // 60} 分 {duration % 60} 秒"
@@ -1385,12 +1751,12 @@ def execute_backup():
     send_telegram(report_msg)
 
 def execute_mirrors_only():
-    """專用立即觸發：本地直接並行同步所有鏡像雲端 (排除主儲存 OD1)"""
+    """專用立即觸發：本地直接並行同步所有健康鏡像雲端 (排除主儲存)"""
     logging.info("Starting Direct Local -> Mirrors Concurrent Sync...")
     start_time = time.time()
 
-    can_proceed, status = run_health_guard()
-    if not can_proceed:
+    healthy_clusters, skipped_clusters, status = run_health_guard_for_backup()
+    if not healthy_clusters:
         logging.warning(f"Health guard blocked mirror with status: {status}")
         return
 
@@ -1398,10 +1764,10 @@ def execute_mirrors_only():
     logging.info(f"Discovered backup target folders: {targets}")
 
     all_clusters = get_all_union_clusters()
-    primary = "od1_union" if "od1_union" in all_clusters else all_clusters[0]
-    mirror_clusters = [c for c in all_clusters if c != primary]
+    primary = "gd1_union" if "gd1_union" in all_clusters else ("od1_union" if "od1_union" in all_clusters else all_clusters[0])
+    mirror_clusters = [c for c in healthy_clusters if c != primary]
     if not mirror_clusters:
-        logging.warning("No mirror clusters found in config.")
+        logging.warning("No healthy mirror clusters found in config.")
         return
 
     logging.info(f"=== Starting Concurrent Direct Sync to Mirrors ({', '.join(mirror_clusters)}) ===")
@@ -1409,6 +1775,10 @@ def execute_mirrors_only():
     sync_results = {
         primary_crypt: (True, "⚪ 主本略過 (僅同步鏡像)")
     }
+    for skipped_cluster, reason in skipped_clusters.items():
+        if skipped_cluster != primary:
+            sync_results[skipped_cluster.replace("_union", "_crypt")] = (False, f"⛔ 已熔斷略過 ({reason})")
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(mirror_clusters))) as executor:
         future_map = {}
         for c in mirror_clusters:
@@ -1438,6 +1808,45 @@ def execute_mirrors_only():
     send_telegram(report_msg)
 
 # ================= Daemon Loop =================
+def _parse_schedule_minutes(schedule_time: str) -> int:
+    """Parse HH:MM schedule string into minutes since midnight, defaulting to 02:00."""
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", schedule_time or "")
+    if not m:
+        return 2 * 60
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour * 60 + minute
+    return 2 * 60
+
+
+def evaluate_daemon_schedule(
+    now: datetime,
+    schedule_time: str,
+    last_backup_date: str,
+    last_health_slot: tuple[str, int] | None,
+) -> tuple[bool, bool, str, tuple[str, int]]:
+    """
+    Determine whether the daily backup and/or 6-hour health check should fire.
+    Tracks YYYY-MM-DD for daily backup and (YYYY-MM-DD, hour // 6) for 6-hour checks
+    so long-running jobs crossing minute boundaries never miss scheduled triggers.
+    """
+    current_date_str = now.strftime("%Y-%m-%d")
+    now_minutes = now.hour * 60 + now.minute
+    sched_minutes = _parse_schedule_minutes(schedule_time)
+
+    should_run_backup = False
+    new_backup_date = last_backup_date
+    if last_backup_date != current_date_str and now_minutes >= sched_minutes:
+        should_run_backup = True
+        new_backup_date = current_date_str
+
+    current_health_slot = (current_date_str, now.hour // 6)
+    should_run_health = last_health_slot != current_health_slot
+    new_health_slot = current_health_slot
+
+    return should_run_backup, should_run_health, new_backup_date, new_health_slot
+
+
 def run_daemon():
     logging.info(f"fnOS Backup Daemon started. Daily scheduled sync time: {SYNC_SCHEDULE_TIME}")
 
@@ -1453,22 +1862,26 @@ def run_daemon():
         reply_markup=STATUS_KEYBOARD
     )
 
-    last_sync_date = ""
-    last_health_check_hour = -1
+    startup_now = datetime.now()
+    startup_date = startup_now.strftime("%Y-%m-%d")
+    startup_minutes = startup_now.hour * 60 + startup_now.minute
+    # Avoid firing an unexpected backup immediately when restarting after today's scheduled time
+    last_backup_date = startup_date if startup_minutes > _parse_schedule_minutes(SYNC_SCHEDULE_TIME) else ""
+    last_health_slot: tuple[str, int] | None = (startup_date, startup_now.hour // 6)
 
     while running:
         now = datetime.now()
-        current_time_str = now.strftime("%H:%M")
-        current_date_str = now.strftime("%Y-%m-%d")
+        should_backup, should_health, last_backup_date, last_health_slot = evaluate_daemon_schedule(
+            now=now,
+            schedule_time=SYNC_SCHEDULE_TIME,
+            last_backup_date=last_backup_date,
+            last_health_slot=last_health_slot,
+        )
 
-        # Daily scheduled execution
-        if current_time_str == SYNC_SCHEDULE_TIME and last_sync_date != current_date_str:
-            last_sync_date = current_date_str
+        if should_backup:
             execute_backup()
 
-        # Regular health guard check every 6 hours (at 00:00, 06:00, 12:00, 18:00)
-        if now.hour % 6 == 0 and now.hour != last_health_check_hour and now.minute == 0:
-            last_health_check_hour = now.hour
+        if should_health:
             logging.info("Running scheduled 6-hour health check...")
             run_health_guard()
 

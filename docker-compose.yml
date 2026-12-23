@@ -1,27 +1,33 @@
+# Rclone image versions are pinned via RCLONE_IMAGE_TAG in .env (avoid floating :latest)
 services:
   rclone-gui:
-    image: rclone/rclone:latest
+    image: rclone/rclone:${RCLONE_IMAGE_TAG:-1.76.1}
     container_name: rclone-web-dashboard
     restart: unless-stopped
-    ports:
-      - "5572:5572"
+    network_mode: host
     volumes:
       - ./config:/config/rclone
+      - ./web-dist:/web-dist:ro
       - ${NAS_DATA_DIR:-/vol1}:/data:ro,rslave
       - ./logs:/logs
     environment:
       - TZ=Asia/Taipei
     command:
-      - rcd
-      - --rc-web-gui
-      - --rc-web-gui-no-open-browser
-      - --rc-addr=0.0.0.0:5572
-      - --rc-no-auth
+      - gui
+      - /web-dist
+      - --no-open-browser
+      - --addr=${RCLONE_GUI_BIND:-127.0.0.1}:5572
+      - --api-addr=${RCLONE_GUI_BIND:-127.0.0.1}:5573
+      - --user=${RCLONE_GUI_USER:-admin}
+      - --pass=${RCLONE_GUI_PASS:?RCLONE_GUI_PASS must be set in .env}
       - --config=/config/rclone/rclone.conf
 
   backup-guard:
     image: rclone-backup-runner:latest
-    build: .
+    build:
+      context: .
+      args:
+        RCLONE_VERSION: ${RCLONE_IMAGE_TAG:-1.75.1}
     container_name: rclone-backup-guard
     restart: unless-stopped
     volumes:
@@ -35,7 +41,30 @@ services:
       - TZ=Asia/Taipei
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - NAS_DATA_DIR=${NAS_DATA_DIR:-/vol1}
       - FREE_THRESHOLD_GB=${FREE_THRESHOLD_GB:-100.0}
+      - OD_MIN_TOTAL_GB=${OD_MIN_TOTAL_GB:-1024.0}
+      - LOG_MAX_MB=${LOG_MAX_MB:-10.0}
       - SYNC_SCHEDULE_TIME=${SYNC_SCHEDULE_TIME:-02:00}
       - BACKUP_FOLDERS=${BACKUP_FOLDERS:-}
       - SYSTEM_BACKUP_DIR=/mnt/system_backup
+
+  rclone-webdav:
+    image: rclone/rclone:${RCLONE_IMAGE_TAG:-1.76.1}
+    container_name: rclone-webdav-od1
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./config:/config/rclone  # writable so rclone can persist refreshed OneDrive OAuth2 tokens
+      - ./logs:/logs
+    environment:
+      - TZ=Asia/Taipei
+    command:
+      - serve
+      - webdav
+      - "od1_union:"
+      - --addr=${WEBDAV_BIND:-127.0.0.1}:5574
+      - --user=${WEBDAV_USER:-alist}
+      - --pass=${WEBDAV_PASSWORD:?WEBDAV_PASSWORD must be set in .env}
+      - --read-only
+      - --config=/config/rclone/rclone.conf

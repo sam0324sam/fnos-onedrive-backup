@@ -5,6 +5,11 @@ config/*.conf
 .env
 *.key
 *.token
+*.bak
+*.bak*
+
+# Web GUI 靜態產物
+web-dist/
 
 # 運行日誌與臨時檔案
 logs/

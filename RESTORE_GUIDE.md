@@ -1,17 +1,18 @@
 # 🛡️ fnOS 系統磁碟災難復原手冊 (Disaster Recovery SOP)
 
-> **當現役的 120G 系統 SSD 損壞、無法開機時，請依照本手冊步驟於 3 分鐘內完整還原系統。**
+> **當現役的系統 SSD 損壞、無法開機時，請依照本手冊步驟於 3 分鐘內完整還原系統。**
 
 ---
 
 ## 📑 核心復原原理
-本備份隨身碟內存放了：
+本備份隨身碟內存放了（由 `scripts/backup_system_os.sh` 自動維護）：
 1. `efi_boot.img`：包含 UEFI 開機導引記錄的位元映像。
-2. `fnos_system_backup_latest.tar.zst`：採用 `zstd` 高壓縮打包的全系統根分區（已排除相片陣列與虛擬目錄，實佔約 12GB 檔案）。
-3. `sde_partition_table.sfdisk`：原始 GPT 分割表結構。
-4. `restore_system.sh`：全自動一鍵還原指令碼。
+2. `fnos_system_backup_latest.tar.zst`：採用 `zstd` 高壓縮打包的全系統根分區（已排除資料陣列與虛擬目錄）。
+3. `disk_partition_table.sfdisk`：原始 GPT 分割表結構（腳本會優先驗證相容性並套用；若新磁碟幾何結構不同，則依 `efi_boot.img` 大小動態建立 EFI 分區，最低 100 MiB）。
+4. `disk_uuids.txt`：原始 `BOOT` 與 `SYSTEM` 分區 UUID 元數據（**必要檔案**，由 `backup_system_os.sh` 自動寫入）。
+5. `restore_system.sh`：全自動一鍵還原指令碼。
 
-透過自動還原**原始磁區 UUID（`fd95eab2-de97-4308-926a-852750bfcb60`）**，還原後新 SSD 開機時系統與引導將 **100% 視為同一顆原始硬碟，零修改設定秒開機**！
+透過從 `disk_uuids.txt` 動態讀取並還原**原始磁區 UUID**，還原後新 SSD 開機時系統與引導將 **100% 視為同一顆原始硬碟，零修改設定秒開機**！
 
 ---
 
@@ -19,8 +20,8 @@
 
 ### 【步驟一】硬體替換
 1. 將損壞的舊 SSD 拔下。
-2. 安裝任何一顆容量 $\ge 120GB$ 的新 SSD（SATA 或 M.2 NVMe 皆可，例如 128G、256G、512G 等）。
-3. **保留此 32GB 備份隨身碟插在 NAS 上**。
+2. 安裝任何一顆容量大於等於原系統已用空間（建議 $\ge 120GB$）的新 SSD（SATA 或 M.2 NVMe 皆可，例如 128G、256G、512G 等）。
+3. **保留此系統備份隨身碟插在 NAS 上**。
 
 ---
 
@@ -40,7 +41,7 @@
    sudo su
    ```
 
-2. 找到此 32GB 備份隨身碟並掛載：
+2. 找到此系統備份隨身碟並掛載：
    ```bash
    # 查看磁碟標籤，找到標籤為 FNOS_SYS_BACKUP 的分區
    mkdir -p /mnt/backup
@@ -52,7 +53,7 @@
    ```bash
    lsblk -d -o NAME,SIZE,MODEL,TRAN
    ```
-   > ⚠️ **請務必仔細核對新 SSD 的代號（例如 `/dev/sda` 或 `/dev/nvme0n1`），絕對不可指定到 4 顆 12TB 硬碟！**
+   > ⚠️ **請務必仔細核對新 SSD 的代號（例如 `/dev/sda` 或 `/dev/nvme0n1`），絕對不可指定到資料硬碟陣列！**
 
 4. 執行一鍵還原腳本：
    ```bash
@@ -64,20 +65,21 @@
    ```
 
 5. 依提示輸入大寫 `YES`，腳本將在 **2 ~ 3 分鐘內自動完成**：
-   - 重建 GPT 分割表
+   - 前置驗證 `disk_uuids.txt` 與備份壓縮檔存在且可解析（驗證失敗會在寫入磁碟前中止）
+   - 優先驗證並套用 `disk_partition_table.sfdisk`，或依 `efi_boot.img` 動態建立 GPT 分割表
+   - 格式化並寫回原始 `BOOT` 與 `SYSTEM` 分區 UUID
    - 還原 EFI 引導分區
-   - 格式化並分配原始系統 UUID
-   - 解壓縮還原 12GB 系統檔案
-   - 修復系統掛載目錄與權限
+   - 解壓縮還原系統檔案並保留原始權限、xattrs 與 ACLs
+   - 重建系統掛載目錄與 `/tmp` 權限
 
 ---
 
 ## 🏁 完工開機
-1. 移除開機救援隨身碟（32GB 備份隨身碟可繼續插在 NAS 上）。
+1. 移除開機救援隨身碟（系統備份隨身碟可繼續插在 NAS 上）。
 2. 輸入 `reboot` 重新啟動主機。
 3. **主機將自動由新 SSD 開機進入 fnOS**：
    - 所有使用者帳號、密碼、IP 設定 100% 保持原樣。
-   - 4 顆 12TB 硬碟（`/vol1`）與 NVMe Docker（`/vol2`）自動掛載，完全無縫銜接！
+   - 資料儲存陣列（`/vol1`）與 NVMe Docker（`/vol2`）自動掛載，完全無縫銜接！
 
 ---
-*文件維護：fnOS SRE 自動化運維中心 ｜ 生成時間：2026-09-08*
+*文件維護：fnOS SRE 自動化運維中心*

@@ -1,40 +1,21 @@
 # ================================================================
 # fnOS 4-3-2 跨雲端雙巨頭備份 Rclone 配置範本 (rclone.conf.example)
-# 架構：OD1 (微軟 5TB 主儲存) + GD1 (谷歌 5TB 鏡像一) + GD2 (谷歌 5TB 鏡像二)
-# 請複製此檔為 rclone.conf，並填入實際 Token 與加密密鑰
+# 現行主力架構：GD1 (Google 5TB) + GD3 (Google 5TB) + OD1 (Microsoft OneDrive 多帳號合流池)
+# 守衛程式會自動動態探索所有 [*_union] 區塊，無需修改程式碼。
+# 請複製此檔為 config/rclone.conf，並填入實際 Token 與加密密鑰。
+# ================================================================
+#
+# ⚠️ 加密參數安全說明 (filename_encryption / directory_name_encryption / password2):
+# - 既有已寫入資料之環境：切勿直接修改 filename_encryption、directory_name_encryption 或 password2，
+#   否則既有雲端檔案將無法被新設定解密讀取（必須先完整遷移或重新備份）。
+# - 全新初次部署環境（強烈建議）：
+#     filename_encryption = standard
+#     directory_name_encryption = true
+#     password2 = YOUR_OBSCURED_SALT_PASSWORD   # 使用 `rclone obscure <salt>` 產生
+#   可同時加密檔名與目錄名稱，避免雲端供應商看見目錄結構與檔名元數據。
 # ================================================================
 
-# ---------- 集群 1 (微軟主儲存 OD1 Pool) ----------
-[od1_1]
-type = onedrive
-drive_id = YOUR_DRIVE_ID_1
-drive_type = business
-token = {"access_token":"YOUR_ACCESS_TOKEN","token_type":"Bearer","refresh_token":"YOUR_REFRESH_TOKEN","expiry":"2026-09-06T18:00:00.0000000+08:00"}
-access_scopes = Files.Read Files.ReadWrite offline_access
-
-# [虛擬合流層 - 單帳號 alias 模式]
-[od1_union]
-type = alias
-remote = od1_1:fnOS_Backup
-
-# [多帳號擴充模式 - 方案 A 循序填滿 (Sequential Fill / 溢流模式)]
-# 當接入第 2 個帳號 (od1_2) 時，註解上方 alias，改用下方 union 設定：
-# [od1_union]
-# type = union
-# upstreams = od1_1:fnOS_Backup od1_2:fnOS_Backup
-# action_policy = epff
-# create_policy = ff
-# min_free_space = 50G
-
-# [客戶端強加密層 (XSalsa20)]
-[od1_crypt]
-type = crypt
-remote = od1_union:
-filename_encryption = off
-directory_name_encryption = false
-password = YOUR_OBSCURED_PASSWORD
-
-# ---------- 集群 2 (Google Drive 5TB 國際公有雲鏡像一 GD1 Pool) ----------
+# ---------- 集群 1 (Google Drive 5TB 主儲存 GD1 Pool) ----------
 [gd1_1]
 type = drive
 scope = drive
@@ -45,49 +26,71 @@ token = {"access_token":"YOUR_ACCESS_TOKEN","token_type":"Bearer","refresh_token
 type = alias
 remote = gd1_1:fnOS_Backup
 
-# [客戶端強加密還原層 (XSalsa20)]
+# [客戶端強加密層 (XSalsa20)]
 [gd1_crypt]
 type = crypt
 remote = gd1_union:
+# 既有相容設定（全新部署建議改為 standard / true 並加入 password2）
 filename_encryption = off
 directory_name_encryption = false
 password = YOUR_OBSCURED_PASSWORD
+# password2 = YOUR_OBSCURED_SALT_PASSWORD
 
-# ---------- 集群 3 (Google Drive 5TB 國際公有雲鏡像二 GD2 Pool) ----------
-[gd2_1]
+# ---------- 集群 2 (Google Drive 5TB 獨立鏡像 GD3 Pool) ----------
+[gd3_1]
 type = drive
 scope = drive
 token = {"access_token":"YOUR_ACCESS_TOKEN","token_type":"Bearer","refresh_token":"YOUR_REFRESH_TOKEN","expiry":"2026-09-06T18:00:00.0000000+08:00"}
 
 # [虛擬合流層 - 單帳號 alias 模式]
-[gd2_union]
+[gd3_union]
 type = alias
-remote = gd2_1:fnOS_Backup
+remote = gd3_1:fnOS_Backup
 
-# [客戶端強加密還原層 (XSalsa20)]
-[gd2_crypt]
+# [客戶端強加密層 (XSalsa20)]
+[gd3_crypt]
 type = crypt
-remote = gd2_union:
+remote = gd3_union:
+# 既有相容設定（全新部署建議改為 standard / true 並加入 password2）
 filename_encryption = off
 directory_name_encryption = false
 password = YOUR_OBSCURED_PASSWORD
+# password2 = YOUR_OBSCURED_SALT_PASSWORD
 
-# ---------- (選用/歷史) 集群 OD2 (微軟第二租戶鏡像) ----------
-# 若有第二個獨立微軟租戶，可取消以下註解啟用：
-# [od2_1]
+# ---------- 集群 3 (Microsoft OneDrive 多帳號合流池 OD1 Pool) ----------
+# 避開 Entra ID 全域權限死鎖，強制使用限縮作用域 access_scopes
+[od1_1]
+type = onedrive
+drive_id = YOUR_DRIVE_ID_1
+drive_type = business
+token = {"access_token":"YOUR_ACCESS_TOKEN","token_type":"Bearer","refresh_token":"YOUR_REFRESH_TOKEN","expiry":"2026-09-06T18:00:00.0000000+08:00"}
+access_scopes = Files.Read Files.ReadWrite offline_access
+
+# 若為多帳號合流池 (如 od1_1 ~ od1_5)，可依下方範例新增 od1_2 ... od1_5 並切換 od1_union 為 union：
+# [od1_2]
 # type = onedrive
 # drive_id = YOUR_DRIVE_ID_2
 # drive_type = business
 # token = {"access_token":"YOUR_ACCESS_TOKEN","token_type":"Bearer","refresh_token":"YOUR_REFRESH_TOKEN","expiry":"2026-09-06T18:00:00.0000000+08:00"}
 # access_scopes = Files.Read Files.ReadWrite offline_access
-#
-# [od2_union]
-# type = alias
-# remote = od2_1:fnOS_Backup
-#
-# [od2_crypt]
-# type = crypt
-# remote = od2_union:
-# filename_encryption = off
-# directory_name_encryption = false
-# password = YOUR_OBSCURED_PASSWORD
+
+# [虛擬合流層 - 單帳號 alias 或多帳號 union 溢流模式]
+[od1_union]
+type = alias
+remote = od1_1:fnOS_Backup
+# 多帳號擴充模式 (循序填滿 / 溢流模式)：
+# type = union
+# upstreams = od1_1:fnOS_Backup od1_2:fnOS_Backup od1_3:fnOS_Backup od1_4:fnOS_Backup od1_5:fnOS_Backup
+# action_policy = epff
+# create_policy = ff
+# min_free_space = 110G
+
+# [客戶端強加密層 (XSalsa20)]
+[od1_crypt]
+type = crypt
+remote = od1_union:
+# 既有相容設定（全新部署建議改為 standard / true 並加入 password2）
+filename_encryption = off
+directory_name_encryption = false
+password = YOUR_OBSCURED_PASSWORD
+# password2 = YOUR_OBSCURED_SALT_PASSWORD
