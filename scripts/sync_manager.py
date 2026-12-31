@@ -1487,7 +1487,7 @@ def generate_realtime_status_report() -> str:
             lines.append(f"• 狀態：🟢 <b>已掛載就緒</b>{space_str}")
             lines.append(f"• 最新快照：<b>{sz}</b> (<code>{mtime}</code>)")
             lines.append(f"• 救援資源：{efi_status} efi_boot.img ｜ {restore_status} restore_system.sh")
-            lines.append("• 排程週期：每週日 03:00 自動備份 (保留 4 份)")
+            lines.append("• 排程週期：每週日 03:00 自動備份 (保留 3 份)")
         else:
             lines.append("• 狀態：🟡 隨身碟已掛載，尚未建立快照檔")
     else:

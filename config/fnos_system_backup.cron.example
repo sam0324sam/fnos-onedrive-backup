@@ -11,5 +11,5 @@
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# 每週日凌晨 03:00 自動執行系統 SSD 快照並輪替保留最新 4 份
-0 3 * * 0 root BACKUP_DIR=/mnt/system_backup OS_BACKUP_WARN_PCT=80 /vol2/1000/docker/rclone-backup/scripts/backup_system_os.sh
+# 每週日凌晨 03:00 自動執行系統 SSD 快照並輪替保留最新 3 份 (可透過 OS_BACKUP_KEEP_COUNT 覆寫)
+0 3 * * 0 root BACKUP_DIR=/mnt/system_backup OS_BACKUP_KEEP_COUNT=3 OS_BACKUP_WARN_PCT=80 /vol2/1000/docker/rclone-backup/scripts/backup_system_os.sh

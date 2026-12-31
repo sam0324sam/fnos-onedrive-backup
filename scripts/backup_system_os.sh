@@ -9,6 +9,11 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 BACKUP_DIR="${BACKUP_DIR:-/mnt/system_backup}"
 OS_BACKUP_WARN_PCT="${OS_BACKUP_WARN_PCT:-80}"
+OS_BACKUP_KEEP_COUNT="${OS_BACKUP_KEEP_COUNT:-3}"
+if ! [[ "$OS_BACKUP_KEEP_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "❌ 錯誤：OS_BACKUP_KEEP_COUNT 必須為正整數 (目前值: '${OS_BACKUP_KEEP_COUNT}')！" >&2
+    exit 1
+fi
 DATE=$(date +%Y%m%d_%H%M%S)
 ARCHIVE_NAME="fnos_system_backup_${DATE}.tar.zst"
 TARGET_ARCHIVE="${BACKUP_DIR}/${ARCHIVE_NAME}"
@@ -103,10 +108,10 @@ ARCHIVE_SIZE=$(du -h "$TARGET_ARCHIVE" | cut -f1)
 
 echo "✅ 系統打包完成！耗時: ${DURATION} 秒，備份檔大小: ${ARCHIVE_SIZE}"
 
-# 6. 歷史版本輪替 (保留最新 4 份，排除 latest 軟連結)
-echo "[4/4] 執行歷史版本輪替 (保留最新 4 份)..."
+# 6. 歷史版本輪替 (預設保留最新 3 份，可透過 OS_BACKUP_KEEP_COUNT 覆寫，排除 latest 軟連結)
+echo "[4/4] 執行歷史版本輪替 (保留最新 ${OS_BACKUP_KEEP_COUNT} 份)..."
 cd "$BACKUP_DIR"
-ls -t fnos_system_backup_[0-9]*.tar.zst 2>/dev/null | tail -n +5 | while read -r old_backup; do
+ls -t fnos_system_backup_[0-9]*.tar.zst 2>/dev/null | tail -n +$((OS_BACKUP_KEEP_COUNT + 1)) | while read -r old_backup; do
     if [ -n "$old_backup" ] && [ -f "$old_backup" ]; then
         echo "🗑️  刪除過期快照: $old_backup"
         rm -f "$old_backup"

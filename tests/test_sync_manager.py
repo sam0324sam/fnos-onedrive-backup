@@ -648,6 +648,7 @@ upstreams = od1_1:fnOS_Backup
         self.assertIn("✅ efi_boot.img", report)
         self.assertIn("❌ 缺失 restore_system.sh", report)
         self.assertIn("/volume1", report)
+        self.assertIn("保留 3 份", report)
 
 
 class TestShellScriptsAndSecurityRegressions(unittest.TestCase):
@@ -679,6 +680,76 @@ class TestShellScriptsAndSecurityRegressions(unittest.TestCase):
             script_path = REPO_ROOT / "scripts" / script_name
             res = subprocess.run([bash_bin, "-n", str(script_path)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, msg=f"bash -n failed for {script_name}: {res.stderr}")
+
+    def test_backup_system_os_retention_default_validation_and_rotation(self):
+        script_path = REPO_ROOT / "scripts" / "backup_system_os.sh"
+        script_text = script_path.read_text(encoding="utf-8")
+        cron_text = (REPO_ROOT / "config" / "fnos_system_backup.cron.example").read_text(encoding="utf-8")
+
+        self.assertIn('OS_BACKUP_KEEP_COUNT="${OS_BACKUP_KEEP_COUNT:-3}"', script_text)
+        self.assertIn("tail -n +$((OS_BACKUP_KEEP_COUNT + 1))", script_text)
+        self.assertNotIn("tail -n +5", script_text)
+        self.assertIn("保留最新 3 份", cron_text)
+        self.assertIn("OS_BACKUP_KEEP_COUNT=3", cron_text)
+
+        bash_bin = self._find_working_bash()
+        if not bash_bin:
+            self.skipTest("No working bash executable available on this host")
+
+        # Invalid OS_BACKUP_KEEP_COUNT values must exit non-zero cleanly
+        for bad_val in ("0", "-1", "abc", "08"):
+            env = os.environ.copy()
+            env["OS_BACKUP_KEEP_COUNT"] = bad_val
+            res = subprocess.run(
+                [bash_bin, str(script_path)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertNotEqual(res.returncode, 0, msg=f"Expected failure for OS_BACKUP_KEEP_COUNT={bad_val!r}")
+            self.assertIn("OS_BACKUP_KEEP_COUNT", res.stderr)
+
+        # Verify retention formula keeps latest N timestamped snapshots and preserves latest pointer
+        for keep_count, expected_kept in (
+            (3, ["fnos_system_backup_20261205_030000.tar.zst", "fnos_system_backup_20261204_030000.tar.zst", "fnos_system_backup_20261203_030000.tar.zst"]),
+            (2, ["fnos_system_backup_20261205_030000.tar.zst", "fnos_system_backup_20261204_030000.tar.zst"]),
+        ):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                names = [
+                    "fnos_system_backup_20261201_030000.tar.zst",
+                    "fnos_system_backup_20261202_030000.tar.zst",
+                    "fnos_system_backup_20261203_030000.tar.zst",
+                    "fnos_system_backup_20261204_030000.tar.zst",
+                    "fnos_system_backup_20261205_030000.tar.zst",
+                ]
+                base_ts = 1700000000
+                for idx, name in enumerate(names):
+                    f = tmp_path / name
+                    f.write_bytes(b"snapshot")
+                    os.utime(f, (base_ts + idx * 60, base_ts + idx * 60))
+                latest_file = tmp_path / "fnos_system_backup_latest.tar.zst"
+                latest_file.write_bytes(b"latest")
+
+                rotate_cmd = (
+                    'cd "$1" && '
+                    'ls -t fnos_system_backup_[0-9]*.tar.zst 2>/dev/null '
+                    '| tail -n +$((OS_BACKUP_KEEP_COUNT + 1)) '
+                    '| while read -r old_backup; do [ -n "$old_backup" ] && [ -f "$old_backup" ] && rm -f "$old_backup"; done'
+                )
+                env = os.environ.copy()
+                env["OS_BACKUP_KEEP_COUNT"] = str(keep_count)
+                res = subprocess.run(
+                    [bash_bin, "-c", rotate_cmd, "_", str(tmp_path)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                remaining = sorted(p.name for p in tmp_path.iterdir())
+                self.assertEqual(remaining, sorted(expected_kept + ["fnos_system_backup_latest.tar.zst"]))
 
     def test_no_hardcoded_personal_chat_id_or_fallback_uuids(self):
         sync_text = (REPO_ROOT / "scripts" / "sync_manager.py").read_text(encoding="utf-8")
